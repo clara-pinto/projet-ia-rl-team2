@@ -28,7 +28,7 @@ PROFILS = {
 DELTA_VITESSE = 0.3
 VITESSE_MIN   = 1.0
 VITESSE_MAX   = 6.0
-DUREE_SEGMENT = 60   # secondes par segment
+DIST_KM_SEG   = 1_000  # 1 km par segment (en mètres)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -120,14 +120,21 @@ class CourseEnv:
         elif action == 2:
             self.vitesse = min(VITESSE_MAX, self.vitesse + DELTA_VITESSE)
 
-        dist_seg             = self.vitesse * DUREE_SEGMENT
+        # Segment = 1 km (ou tronçon restant si inférieur à 1 km)
+        dist_restante_avant = max(0.0, self.distance_totale - self.dist_parcourue)
+        dist_seg            = min(DIST_KM_SEG, dist_restante_avant)
         self.dist_parcourue += dist_seg
 
+        # Temps écoulé sur ce kilomètre (s) = distance / vitesse
+        temps_seg = dist_seg / self.vitesse if self.vitesse > 0 else 0.0
+
         bruit_fc  = np.random.normal(0, 1)
-        delta_fc  = (action - 1) * 4 + bruit_fc
+        # FC : variation proportionnelle au temps (sur 1 km), ≈ même amplitude que l'ancien pas/60 s
+        delta_fc  = (action - 1) * 4 * (temps_seg / 60.0) + bruit_fc
         self.fc   = float(np.clip(self.fc + delta_fc, 60, 220))
 
-        cout_seg       = (self.vitesse ** 2) / (1000 * self.profil["cout_seuil"])
+        # Coût énergétique proportionnel à la distance parcourue (1 km)
+        cout_seg       = (self.vitesse ** 2) * dist_seg / (1_000_000 * self.profil["cout_seuil"])
         self.cout_cum += cout_seg
 
         if self.fc > 200 and self.cout_cum > self.profil["cout_seuil"] * 1.5:
@@ -231,11 +238,17 @@ def generer_plan(genre: str, niveau: int, distance_totale: float,
         # Allure en min/km
         allure_minkm = (1000 / env.vitesse / 60) if env.vitesse > 0 else 99
 
+        # Temps mis sur ce km : c'est l'allure même (1 000 m / vitesse)
+        # Le dernier segment peut faire moins de 1 km, mais l'allure reste la même
+        temps_km_s  = 1000.0 / env.vitesse if env.vitesse > 0 else 0.0
+        temps_km_m  = int(temps_km_s // 60)
+        temps_km_s2 = int(temps_km_s % 60)
+
         segments.append({
-            "Segment":          t,
+            "Km":               t,
             "Dist. parcourue":  f"{dist_p:,.0f} m",
             "Dist. restante":   f"{dist_r:,.0f} m",
-            "Vitesse":          f"{env.vitesse:.2f} m/s",
+            "Temps / km":       f"{temps_km_m}:{temps_km_s2:02d}",
             "Allure":           f"{int(allure_minkm)}:{int((allure_minkm % 1)*60):02d} /km",
             "Consigne":         ACTION_LABEL[action],
             "FC estimée":       f"{env.fc:.0f} bpm",
@@ -262,7 +275,7 @@ def generer_plan(genre: str, niveau: int, distance_totale: float,
 def build_charts(segments: list[dict], profil: dict, current_idx: int):
     """Renvoie une figure matplotlib avec 3 sous-graphiques pour les segments joués."""
     shown = segments[: current_idx + 1]
-    mins     = [s["Segment"]   for s in shown]
+    kms      = [s["Km"]        for s in shown]
     vitesses = [s["_vitesse"]  for s in shown]
     fcs      = [s["_fc"]       for s in shown]
     dist_ps  = [s["_dist_p"]   for s in shown]
@@ -278,22 +291,22 @@ def build_charts(segments: list[dict], profil: dict, current_idx: int):
         for sp in ax.spines.values():
             sp.set_color("#444")
 
-    axes[0].plot(mins, vitesses, color="#4fa3e0", linewidth=2)
+    axes[0].plot(kms, vitesses, color="#4fa3e0", linewidth=2)
     axes[0].axhline(VITESSE_MIN, color="#f0a500", linestyle="--", linewidth=1, label="Vitesse min")
-    axes[0].set(title="Vitesse (m/s)", xlabel="Segment", ylabel="m/s")
+    axes[0].set(title="Vitesse (m/s)", xlabel="Km", ylabel="m/s")
     axes[0].legend(facecolor="#1a1d23", labelcolor="white", fontsize=8)
     axes[0].grid(True, alpha=0.2)
 
-    axes[1].plot(mins, fcs, color="#e05454", linewidth=2)
+    axes[1].plot(kms, fcs, color="#e05454", linewidth=2)
     axes[1].axhline(profil["fc_seuil"], color="#ff4444", linestyle="--", linewidth=1, label="Seuil FC")
-    axes[1].set(title="Fréquence cardiaque (bpm)", xlabel="Segment", ylabel="bpm")
+    axes[1].set(title="Fréquence cardiaque (bpm)", xlabel="Km", ylabel="bpm")
     axes[1].legend(facecolor="#1a1d23", labelcolor="white", fontsize=8)
     axes[1].grid(True, alpha=0.2)
 
     total = segments[-1]["_dist_p"]
-    axes[2].plot(mins, dist_ps, color="#4fc97e", linewidth=2)
+    axes[2].plot(kms, dist_ps, color="#4fc97e", linewidth=2)
     axes[2].axhline(total, color="#44ff88", linestyle="--", linewidth=1, label="Objectif")
-    axes[2].set(title="Distance parcourue (m)", xlabel="Segment", ylabel="m")
+    axes[2].set(title="Distance parcourue (m)", xlabel="Km", ylabel="m")
     axes[2].yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
     axes[2].legend(facecolor="#1a1d23", labelcolor="white", fontsize=8)
     axes[2].grid(True, alpha=0.2)
@@ -418,8 +431,8 @@ with col_main:
         # ── Tableau d'optimisation ─────────────────────────────────────────
         st.subheader("📋 Plan d'optimisation segment par segment")
 
-        display_cols = ["Segment", "Dist. parcourue", "Dist. restante",
-                        "Vitesse", "Allure", "Consigne",
+        display_cols = ["Km", "Dist. parcourue", "Dist. restante",
+                        "Temps / km", "Allure", "Consigne",
                         "FC estimée", "Énergie cumulée", "Alerte"]
         df_plan = pd.DataFrame(segments)[display_cols]
 
@@ -485,7 +498,7 @@ with col_main:
         if sim_idx >= 0:
             cur = segments[sim_idx]
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Vitesse actuelle",   cur["Vitesse"])
+            m1.metric("Allure actuelle",    cur["Allure"])
             m2.metric("FC estimée",         cur["FC estimée"])
             m3.metric("Énergie cumulée",    cur["Énergie cumulée"])
             m4.metric("Consigne coach",     cur["Consigne"])
@@ -513,9 +526,17 @@ with col_main:
             last    = segments[-1]
             arrivee = last["_dist_p"] >= distance_m * 0.99
             total_r = sum(s["_reward"] for s in segments)
-            duree_s = n_seg * DUREE_SEGMENT
-            duree_m = duree_s // 60
-            duree_s_r = duree_s % 60
+            # Durée totale = somme (1 km / vitesse) pour tous les segments sauf le dernier
+            # + (distance réelle dernier segment / vitesse) pour le dernier tronçon
+            duree_s = sum(
+                (DIST_KM_SEG / s["_vitesse"]) if s["_vitesse"] > 0 else 0.0
+                for s in segments[:-1]
+            )
+            last_dist = last["_dist_p"] - (segments[-2]["_dist_p"] if len(segments) > 1 else 0.0)
+            if last["_vitesse"] > 0:
+                duree_s += last_dist / last["_vitesse"]
+            duree_m   = int(duree_s // 60)
+            duree_s_r = int(duree_s % 60)
 
             with bilan_placeholder.container():
                 st.markdown("---")
@@ -529,13 +550,13 @@ with col_main:
                 ba.metric("Distance parcourue", f"{last['_dist_p']:,.0f} m")
                 bb.metric("Durée totale",        f"{duree_m} min {duree_s_r:02d} s")
                 bc.metric("Récompense totale RL", f"{total_r:.0f} pts")
-                vitesse_moy = last["_dist_p"] / (n_seg * DUREE_SEGMENT)
+                vitesse_moy = last["_dist_p"] / duree_s if duree_s > 0 else 0
                 allure_moy  = 1000 / vitesse_moy / 60 if vitesse_moy > 0 else 0
                 bd.metric("Allure moyenne", f"{int(allure_moy)}:{int((allure_moy % 1)*60):02d} /km")
 
                 nb_alertes = sum(1 for s in segments if s["Alerte"])
                 col_s1, col_s2 = st.columns(2)
-                col_s1.metric("Segments avec alerte", f"{nb_alertes} / {n_seg}")
+                col_s1.metric("Km avec alerte", f"{nb_alertes} / {n_seg}")
                 col_s2.metric("FC max atteinte", f"{max(s['_fc'] for s in segments):.0f} bpm")
 
         # ─────────────────────────────────────────────────────────────────
